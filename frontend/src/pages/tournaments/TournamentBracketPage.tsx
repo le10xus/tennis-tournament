@@ -42,6 +42,20 @@ function scheduleWhen(value: string) {
   })
 }
 
+function scheduleStageLabel(match: Match): string {
+  if (match.bracket === 'group') {
+    const gender = match.gender_type === 'male'
+      ? 'М'
+      : match.gender_type === 'female' ? 'Ж' : ''
+    return `${gender ? `${gender} · ` : ''}Группа ${match.group}`
+  }
+  if (match.bracket === 'winners' && (match.gender_type === 'male' || match.gender_type === 'female')) {
+    const gender = match.gender_type === 'male' ? 'М' : 'Ж'
+    return `${gender} · ${match.round_number === 1 ? 'Полуфинал' : 'Финал'}`
+  }
+  return ''
+}
+
 function scheduleSide(match: Match, side: 1 | 2) {
   const captain = side === 1 ? match.player1_detail : match.player2_detail
   const partner = side === 1 ? match.pair1_player2_detail : match.pair2_player2_detail
@@ -224,6 +238,14 @@ export function TournamentBracketPage() {
     setGenerating(true)
     setGenError(null)
     try {
+      if (tournament?.format === 'year_final' && registrations.length > 0) {
+        // Сохраняем выбранные вручную группы до генерации, чтобы не потерять их.
+        await Promise.all(
+          registrations.map(reg => (
+            registrationsApi.update(reg.id, { group_name: groupNames[reg.id] ?? '' })
+          )),
+        )
+      }
       const pairIds = new Set(
         registrations
           .map(registration => registration.pair_id)
@@ -719,6 +741,11 @@ export function TournamentBracketPage() {
                       <td>{scheduleWhen(match.scheduled_at!)}</td>
                       <td>{match.court ?? '—'}</td>
                       <td>
+                        {isYearFinal && scheduleStageLabel(match) && (
+                          <span className="col-secondary">
+                            {scheduleStageLabel(match)} ·{' '}
+                          </span>
+                        )}
                         {scheduleSide(match, 1)} — {scheduleSide(match, 2)}
                         {match.score ? ` · ${match.score}` : ''}
                       </td>
