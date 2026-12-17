@@ -506,9 +506,10 @@ export function TournamentBracketPage() {
 
           {isYearFinal && (
             <p className="seed-hint">
-              Итоговый турнир: 6 мужчин + 6 женщин. У каждого пола две группы A/B,
-              затем два полуфинала и финал. Матча за 3-е место нет.
-              Сетку можно создать даже без заявок — слоты будут TBD.
+              Итоговый турнир: 6 мужчин + 6 женщин. Мужчины и женщины играют
+              отдельно: у каждого пола две группы A/B по 3 человека, затем два
+              полуфинала и финал. Матча за 3-е место нет. Сетку можно создать
+              даже без заявок — слоты будут TBD.
             </p>
           )}
 
@@ -1189,6 +1190,9 @@ function FinalGroupAssignPanel({
           .sort((a, b) => (
             a.player_detail.last_name.localeCompare(b.player_detail.last_name, 'ru')
           ))
+        const groupOf = (reg: Registration) => groupNames[reg.id] ?? reg.group_name ?? ''
+        const groupA = rows.filter(reg => groupOf(reg) === 'A').length
+        const groupB = rows.filter(reg => groupOf(reg) === 'B').length
         return (
           <div className="final-groups-panel__section" key={section.gender}>
             <h3 className="final-groups-panel__title">
@@ -1198,34 +1202,46 @@ function FinalGroupAssignPanel({
             {rows.length === 0 ? (
               <p className="seed-hint">Нет участников.</p>
             ) : (
-              <table className="table">
-                <thead>
-                  <tr>
-                    <th>Участник</th>
-                    <th>Группа</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {rows.map(reg => (
-                    <tr key={reg.id}>
-                      <td className="col-name">
-                        {reg.player_detail.last_name} {reg.player_detail.first_name}
-                      </td>
-                      <td>
-                        <select
-                          className="filter-select"
-                          value={groupNames[reg.id] ?? reg.group_name ?? ''}
-                          onChange={event => onChange(reg.id, event.target.value)}
-                        >
-                          <option value="">— не выбрана —</option>
-                          <option value="A">Группа A</option>
-                          <option value="B">Группа B</option>
-                        </select>
-                      </td>
+              <>
+                <p className="seed-hint">
+                  Группа A: {groupA} / 3 · Группа B: {groupB} / 3
+                </p>
+                <table className="table">
+                  <thead>
+                    <tr>
+                      <th>Участник</th>
+                      <th>Группа</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {rows.map(reg => {
+                      const current = groupOf(reg)
+                      return (
+                        <tr key={reg.id}>
+                          <td className="col-name">
+                            {reg.player_detail.last_name} {reg.player_detail.first_name}
+                          </td>
+                          <td>
+                            <select
+                              className="filter-select"
+                              value={current}
+                              onChange={event => onChange(reg.id, event.target.value)}
+                            >
+                              <option value="">— не выбрана —</option>
+                              <option value="A" disabled={groupA >= 3 && current !== 'A'}>
+                                Группа A
+                              </option>
+                              <option value="B" disabled={groupB >= 3 && current !== 'B'}>
+                                Группа B
+                              </option>
+                            </select>
+                          </td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </>
             )}
           </div>
         )

@@ -892,6 +892,7 @@ class TournamentViewSet(ModelViewSet):
     # ── Итоговый турнир: 6 мужчин + 6 женщин ───────────────────────────────
 
     FINAL_GROUP_LABELS = ("A", "B")
+    FINAL_GROUP_SIZE = 3
     FINAL_GROUP_ADVANCE = 2
     FINAL_PER_GENDER = 6
 
@@ -974,6 +975,18 @@ class TournamentViewSet(ModelViewSet):
                     })
             groups = self._split_final_groups(items)
             for label in self.FINAL_GROUP_LABELS:
+                if len(groups[label]) > self.FINAL_GROUP_SIZE:
+                    gender_title = "мужчин" if gender == "male" else "женщин"
+                    return Response(
+                        {
+                            "detail": (
+                                f"У {gender_title} в группе {label} не может быть "
+                                f"больше {self.FINAL_GROUP_SIZE} участников."
+                            )
+                        },
+                        status=http_status.HTTP_400_BAD_REQUEST,
+                    )
+            for label in self.FINAL_GROUP_LABELS:
                 participants = [
                     (item["player"], item["partner"])
                     for item in groups[label]
@@ -1037,15 +1050,17 @@ class TournamentViewSet(ModelViewSet):
             }
             group_a = standings_by_group["A"][:self.FINAL_GROUP_ADVANCE]
             group_b = standings_by_group["B"][:self.FINAL_GROUP_ADVANCE]
-            # Порядок для _seed_slots(4): позиции 0/3/1/2 →
-            # полуфиналы A1–B2 и B1–A2.
-            ordered_rows = [
-                group_a[0] if len(group_a) > 0 else None,
-                group_b[0] if len(group_b) > 0 else None,
-                group_b[1] if len(group_b) > 1 else None,
-                group_a[1] if len(group_a) > 1 else None,
+            # Полуфиналы: A1 — B2 и B1 — A2.
+            semifinal_pairs = [
+                (
+                    group_a[0] if len(group_a) > 0 else None,
+                    group_b[1] if len(group_b) > 1 else None,
+                ),
+                (
+                    group_b[0] if len(group_b) > 0 else None,
+                    group_a[1] if len(group_a) > 1 else None,
+                ),
             ]
-            qualified_rows = [row for row in ordered_rows if row is not None]
 
             playoff_matches = list(
                 Match.objects
@@ -1073,12 +1088,6 @@ class TournamentViewSet(ModelViewSet):
                 if match.round_number == 1
             ]
             first_round.sort(key=lambda match: match.slot_index)
-            size = max(len(first_round) * 2, 2)
-            participants = [
-                (row["player"], row["partner"])
-                for row in qualified_rows
-            ]
-            slots = self._seed_slots(participants, size)
 
             for match in playoff_matches:
                 match.player1 = None
@@ -1090,12 +1099,15 @@ class TournamentViewSet(ModelViewSet):
                 match.score = ""
 
             for index, match in enumerate(first_round):
-                first = slots[2 * index] if 2 * index < size else None
-                second = slots[2 * index + 1] if 2 * index + 1 < size else None
-                if first:
-                    match.player1, match.pair1_player2 = first
-                if second:
-                    match.player2, match.pair2_player2 = second
+                if index >= len(semifinal_pairs):
+                    continue
+                first_row, second_row = semifinal_pairs[index]
+                if first_row:
+                    match.player1 = first_row["player"]
+                    match.pair1_player2 = first_row["partner"]
+                if second_row:
+                    match.player2 = second_row["player"]
+                    match.pair2_player2 = second_row["partner"]
 
             Match.objects.bulk_update(
                 playoff_matches,

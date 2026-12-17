@@ -18,7 +18,7 @@ def final_tournament(db):
     )
 
 
-def make_final_registrations(final_tournament, player_factory):
+def make_final_registrations(final_tournament, player_factory, assign_groups=True):
     men = [player_factory(gender="male") for _ in range(6)]
     women = [player_factory(gender="female") for _ in range(6)]
     for index, player in enumerate(men):
@@ -26,7 +26,7 @@ def make_final_registrations(final_tournament, player_factory):
             tournament=final_tournament,
             player=player,
             status=TournamentRegistration.Status.APPROVED,
-            group_name="A" if index < 3 else "B",
+            group_name=("A" if index < 3 else "B") if assign_groups else "",
             seed=index + 1,
         )
     for index, player in enumerate(women):
@@ -34,7 +34,7 @@ def make_final_registrations(final_tournament, player_factory):
             tournament=final_tournament,
             player=player,
             status=TournamentRegistration.Status.APPROVED,
-            group_name="A" if index < 3 else "B",
+            group_name=("A" if index < 3 else "B") if assign_groups else "",
             seed=index + 1,
         )
     return men, women
@@ -134,20 +134,102 @@ class TestYearFinal:
             if match.gender_type == "male" and match.group == "B":
                 assert {match.player1_id, match.player2_id} <= male_b_ids
 
+        for gender in ("male", "female"):
+            for label in ("A", "B"):
+                group = [
+                    match for match in group_matches
+                    if match.gender_type == gender and match.group == label
+                ]
+                assert len(group) == 3
+                player_ids = {
+                    player_id
+                    for match in group
+                    for player_id in (match.player1_id, match.player2_id)
+                }
+                assert len(player_ids) == 3
+
+    def test_without_manual_groups_each_gender_is_split_three_and_three(
+        self, staff_client, final_tournament, player_factory
+    ):
+        make_final_registrations(
+            final_tournament, player_factory, assign_groups=False
+        )
+        response = staff_client.post(
+            f"/api/tournaments/{final_tournament.id}/generate_bracket/",
+            {"allow_empty": False},
+            format="json",
+        )
+        assert response.status_code == 201
+
+        for gender in ("male", "female"):
+            for label in ("A", "B"):
+                group = Match.objects.filter(
+                    tournament=final_tournament,
+                    bracket=Match.Bracket.GROUP,
+                    gender_type=gender,
+                    group=label,
+                )
+                player_ids = {
+                    player_id
+                    for match in group
+                    for player_id in (match.player1_id, match.player2_id)
+                }
+                assert len(player_ids) == 3
+                assert group.count() == 3
+
+    def test_more_than_three_in_group_is_rejected(
+        self, staff_client, final_tournament, player_factory
+    ):
+        men = [player_factory(gender="male") for _ in range(6)]
+        women = [player_factory(gender="female") for _ in range(6)]
+        for index, player in enumerate(men):
+            TournamentRegistration.objects.create(
+                tournament=final_tournament,
+                player=player,
+                status=TournamentRegistration.Status.APPROVED,
+                group_name="A" if index < 4 else "B",
+            )
+        for index, player in enumerate(women):
+            TournamentRegistration.objects.create(
+                tournament=final_tournament,
+                player=player,
+                status=TournamentRegistration.Status.APPROVED,
+                group_name="A" if index < 3 else "B",
+            )
+
+        response = staff_client.post(
+            f"/api/tournaments/{final_tournament.id}/generate_bracket/",
+            {"allow_empty": False},
+            format="json",
+        )
+
+        assert response.status_code == 400
+        assert "не может быть больше 3" in response.json()["detail"]
+
     def test_fill_playoff_creates_semis_and_final_for_both_genders(
         self, staff_client, final_tournament, player_factory
     ):
-        make_final_registrations(final_tournament, player_factory)
+        men, women = make_final_registrations(final_tournament, player_factory)
         staff_client.post(
             f"/api/tournaments/{final_tournament.id}/generate_bracket/",
             {"allow_empty": False},
             format="json",
         )
+        players_by_gender = {"male": men, "female": women}
+        rank = {
+            (gender, player.id): index % 3
+            for gender, players in players_by_gender.items()
+            for index, player in enumerate(players)
+        }
         for match in Match.objects.filter(
             tournament=final_tournament, bracket=Match.Bracket.GROUP
         ):
+            first_rank = rank[(match.gender_type, match.player1_id)]
+            second_rank = rank[(match.gender_type, match.player2_id)]
+            match.winner = (
+                match.player1 if first_rank < second_rank else match.player2
+            )
             match.status = Match.Status.FINISHED
-            match.winner = match.player1
             match.set1_home = 6
             match.set1_away = 2
             match.save(update_fields=["status", "winner", "set1_home", "set1_away"])
@@ -159,15 +241,22 @@ class TestYearFinal:
         )
 
         assert response.status_code == 200
-        for gender in ("male", "female"):
-            first_round = Match.objects.filter(
-                tournament=final_tournament,
-                gender_type=gender,
-                bracket=Match.Bracket.WINNERS,
-                round_number=1,
+        for gender, players in players_by_gender.items():
+            first_round = list(
+                Match.objects.filter(
+                    tournament=final_tournament,
+                    gender_type=gender,
+                    bracket=Match.Bracket.WINNERS,
+                    round_number=1,
+                ).order_by("slot_index")
             )
-            assert first_round.count() == 2
-            assert all(match.player1_id and match.player2_id for match in first_round)
+            assert len(first_round) == 2
+            # A1 — B2
+            assert first_round[0].player1_id == players[0].id
+            assert first_round[0].player2_id == players[4].id
+            # B1 — A2
+            assert first_round[1].player1_id == players[3].id
+            assert first_round[1].player2_id == players[1].id
             final = Match.objects.get(
                 tournament=final_tournament,
                 gender_type=gender,
