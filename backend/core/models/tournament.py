@@ -16,6 +16,7 @@ class Tournament(models.Model):
         SINGLE_ELIM = "single_elim", "Олимпийская (с выбыванием)"
         DOUBLE_ELIM = "double_elim", "Двойное выбывание"
         GROUP_PLAYOFF = "group_playoff", "Групповой + плей-офф"
+        YEAR_FINAL = "year_final", "Итоговый турнир"
 
     class Status(models.TextChoices):
         DRAFT = "draft", "Черновик"
@@ -41,7 +42,20 @@ class Tournament(models.Model):
     end_date = models.DateField(null=True, blank=True)
     location = models.CharField(max_length=200, blank=True)
     description = models.TextField(blank=True)
-    max_players = models.PositiveIntegerField(default=16)
+    max_players = models.PositiveIntegerField(
+        default=16,
+        verbose_name="Макс. участников",
+        help_text="Для парного турнира — количество пар, для одиночного — игроков.",
+    )
+    group_count = models.PositiveSmallIntegerField(
+        default=3, verbose_name="Количество групп"
+    )
+    group_advance = models.PositiveSmallIntegerField(
+        default=2, verbose_name="Выходят из группы"
+    )
+    playoff_wildcards = models.PositiveSmallIntegerField(
+        default=0, verbose_name="Дополнительно в плей-офф"
+    )
     courts = models.PositiveSmallIntegerField(default=4, verbose_name="Кортов")
     match_duration_minutes = models.PositiveSmallIntegerField(
         default=60, verbose_name="Длительность матча, мин"
@@ -112,6 +126,13 @@ class TournamentRegistration(models.Model):
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.APPROVED)
     registered_at = models.DateTimeField(auto_now_add=True)
     seed = models.PositiveSmallIntegerField(null=True, blank=True)
+    group_name = models.CharField(
+        max_length=10,
+        blank=True,
+        default="",
+        verbose_name="Группа",
+        help_text="Буква группы для итогового турнира (A/B)",
+    )
     pair_id = models.PositiveSmallIntegerField(null=True, blank=True, help_text="Номер пары (для парных турниров)")
     wildcard = models.BooleanField(default=False, verbose_name="Wild card (WC)")
     invited_by = models.ForeignKey(

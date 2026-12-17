@@ -53,10 +53,13 @@ export const tournamentsApi = {
   delete: (id: number) =>
     http.delete(`/tournaments/${id}/`),
 
-  generateBracket: (id: number, options?: { only_seeded?: boolean }) =>
+  generateBracket: (id: number, options?: { only_seeded?: boolean; allow_empty?: boolean }) =>
     http.post<Match[]>(`/tournaments/${id}/generate_bracket/`, options ?? {}),
 
-  generateSchedule: (id: number, options?: { reset?: boolean }) =>
+  fillPlayoff: (id: number) =>
+    http.post<Match[]>(`/tournaments/${id}/fill_playoff/`, {}),
+
+  generateSchedule: (id: number, options?: { reset?: boolean; allow_tbd?: boolean }) =>
     http.post<ScheduleResult>(
       `/tournaments/${id}/generate_schedule/`,
       options ?? {},

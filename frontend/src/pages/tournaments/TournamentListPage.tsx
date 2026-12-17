@@ -139,7 +139,7 @@ export function TournamentListPage() {
                       {t.status_display}
                     </span>
                   </td>
-                  <td>{categoryLabel(t.kind, t.gender_type)}</td>
+                  <td>{categoryLabel(t.kind, t.gender_type, t.format)}</td>
                   <td className="col-secondary">{t.format_display}</td>
                   <td className="col-secondary">{t.start_date}</td>
                   <td className="col-secondary">{t.location || '—'}</td>

@@ -60,9 +60,18 @@ class MatchSerializer(serializers.ModelSerializer):
         winner = data.get("winner", getattr(self.instance, "winner", None))
         tournament = data.get("tournament", getattr(self.instance, "tournament", None))
 
-        # категория матча задаётся турниром и не редактируется отдельно
+        # категория матча задаётся турниром и не редактируется отдельно;
+        # в итоговом турнире у каждого матча свой пол (мужчины/женщины)
         if tournament is not None:
-            data["gender_type"] = tournament.gender_type
+            if tournament.format == "year_final":
+                if self.instance and self.instance.gender_type in ("male", "female"):
+                    data["gender_type"] = self.instance.gender_type
+                else:
+                    player = p1 or p2
+                    if player and player.gender in ("male", "female"):
+                        data["gender_type"] = player.gender
+            else:
+                data["gender_type"] = tournament.gender_type
 
         all_players = [p for p in (p1, p1p2, p2, p2p2) if p]
         if len(all_players) != len(set(p.pk for p in all_players)):

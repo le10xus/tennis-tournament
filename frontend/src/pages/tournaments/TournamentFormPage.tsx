@@ -22,6 +22,9 @@ const EMPTY: TournamentFormData = {
   location: '',
   description: '',
   max_players: 16,
+  group_count: 3,
+  group_advance: 2,
+  playoff_wildcards: 0,
   courts: 4,
   match_duration_minutes: 60,
   saturday_start_time: '09:00',
@@ -83,6 +86,9 @@ export function TournamentFormPage() {
             location: t.location,
             description: t.description,
             max_players: t.max_players,
+            group_count: t.group_count ?? 3,
+            group_advance: t.group_advance ?? 2,
+            playoff_wildcards: t.playoff_wildcards ?? 0,
             courts: t.courts,
             match_duration_minutes: t.match_duration_minutes,
             saturday_start_time: (t.saturday_start_time || '09:00').slice(0, 5),
@@ -116,6 +122,12 @@ export function TournamentFormPage() {
     setForm(prev => {
       const next = { ...prev, [field]: value }
       if (field === 'kind' && value === 'singles') {
+        next.pair_age_sum_min = null
+      }
+      if (field === 'format' && value === 'year_final') {
+        next.kind = 'singles'
+        next.gender_type = 'mixed'
+        next.max_players = 12
         next.pair_age_sum_min = null
       }
       return next
@@ -168,6 +180,7 @@ export function TournamentFormPage() {
           is_current_user: false,
           registered_at: '',
           seed: null,
+          group_name: '',
           pair_id: null,
           wildcard: false,
           age_ok: true,
@@ -274,18 +287,28 @@ export function TournamentFormPage() {
         />
 
         <div className="form-row">
-          <FormField as="select" label="Категория" required
-            value={categoryValue(form.kind, form.gender_type)}
-            onChange={e => {
-              const cat = CATEGORIES.find(c => c.value === e.target.value)
-              if (cat) { set('kind', cat.kind); set('gender_type', cat.gender) }
-            }}
-            error={errors.kind ?? errors.gender_type}
-          >
-            {CATEGORIES.map(c => (
-              <option key={c.value} value={c.value}>{c.label}</option>
-            ))}
-          </FormField>
+          {form.format === 'year_final' ? (
+            <FormField as="select" label="Категория" required
+              value="singles_mixed"
+              onChange={() => undefined}
+              error={errors.kind ?? errors.gender_type}
+            >
+              <option value="singles_mixed">Мужчины + женщины</option>
+            </FormField>
+          ) : (
+            <FormField as="select" label="Категория" required
+              value={categoryValue(form.kind, form.gender_type)}
+              onChange={e => {
+                const cat = CATEGORIES.find(c => c.value === e.target.value)
+                if (cat) { set('kind', cat.kind); set('gender_type', cat.gender) }
+              }}
+              error={errors.kind ?? errors.gender_type}
+            >
+              {CATEGORIES.map(c => (
+                <option key={c.value} value={c.value}>{c.label}</option>
+              ))}
+            </FormField>
+          )}
 
           <FormField as="select" label="Формат" required
             value={form.format}
@@ -295,6 +318,8 @@ export function TournamentFormPage() {
             <option value="round_robin">Круговой</option>
             <option value="single_elim">Олимпийская (с выбыванием)</option>
             <option value="double_elim">Двойное выбывание</option>
+            <option value="group_playoff">Групповой + плей-офф</option>
+            <option value="year_final">Итоговый турнир (6 мужчин + 6 женщин)</option>
           </FormField>
 
           <FormField as="select" label="Статус"
@@ -325,7 +350,8 @@ export function TournamentFormPage() {
             error={errors.end_date}
           />
           <FormField
-            label="Макс. игроков" type="number" min={2} max={512}
+            label={form.kind === 'doubles' ? 'Макс. пар' : 'Макс. игроков'}
+            type="number" min={2} max={512}
             value={form.max_players}
             onChange={e => set('max_players', Number(e.target.value))}
             error={errors.max_players}
@@ -343,6 +369,43 @@ export function TournamentFormPage() {
             error={errors.match_duration_minutes}
           />
         </div>
+
+        {form.format === 'year_final' && (
+          <p className="seed-hint">
+            Итоговый турнир: 6 мужчин и 6 женщин. У каждого пола две группы
+            (составы заполняются вручную на странице «Сетка»), затем два
+            полуфинала и финал. Матча за 3-е место нет.
+          </p>
+        )}
+
+        {form.format === 'group_playoff' && (
+          <>
+            <div className="form-row">
+              <FormField
+                label="Групп" type="number" min={1} max={8}
+                value={form.group_count}
+                onChange={e => set('group_count', Number(e.target.value))}
+                error={errors.group_count}
+              />
+              <FormField
+                label="Выходят из группы" type="number" min={1} max={8}
+                value={form.group_advance}
+                onChange={e => set('group_advance', Number(e.target.value))}
+                error={errors.group_advance}
+              />
+              <FormField
+                label="Дополнительно лучших" type="number" min={0} max={16}
+                value={form.playoff_wildcards}
+                onChange={e => set('playoff_wildcards', Number(e.target.value))}
+                error={errors.playoff_wildcards}
+              />
+            </div>
+            <p className="seed-hint">
+              В плей-офф: {form.group_count * form.group_advance + form.playoff_wildcards} участник(ов).
+              Сначала играются группы, затем плей-офф. Пустую сетку можно создать до заявок.
+            </p>
+          </>
+        )}
 
         <div className="form-row">
           <FormField
@@ -392,7 +455,13 @@ export function TournamentFormPage() {
         {(form.points_category ?? '') !== '' && (
           <p className="seed-hint">
             Очки считаются по таблице федерации: категория + схема турнира
-            ({form.format === 'double_elim' ? 'двойное выбывание' : form.format === 'round_robin' ? 'групповой' : 'олимпийка'})
+            ({form.format === 'double_elim'
+              ? 'двойное выбывание'
+              : form.format === 'round_robin'
+                ? 'групповой'
+                : form.format === 'group_playoff'
+                  ? 'групповой + плей-офф'
+                  : 'олимпийка'})
             + число участников. Начисляются на странице «Итоги».
           </p>
         )}

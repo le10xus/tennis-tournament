@@ -674,3 +674,83 @@ body.pdf-export * {
   -webkit-print-color-adjust: exact;
   print-color-adjust: exact;
 }
+
+/* Групповой этап + плей-офф */
+.group-stage {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 1rem;
+  margin-bottom: 1.5rem;
+}
+
+.group-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.9rem;
+  background: var(--surface);
+}
+
+.group-card__title {
+  margin: 0 0 0.75rem;
+  font-size: 1rem;
+}
+
+.group-table {
+  margin-bottom: 0.75rem;
+}
+
+.group-matches {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.group-playoff__bracket {
+  margin-top: 1.25rem;
+}
+
+.group-playoff__bracket > .group-card__title {
+  margin-bottom: 0.75rem;
+}
+
+/* Итоговый турнир: 6 мужчин + 6 женщин */
+.year-final {
+  display: flex;
+  flex-direction: column;
+  gap: 2rem;
+}
+
+.year-final__gender {
+  border-top: 1px solid var(--border);
+  padding-top: 1rem;
+}
+
+.year-final__title {
+  margin: 0 0 0.75rem;
+  font-size: 1.25rem;
+}
+
+.year-final__playoff {
+  margin-top: 1.25rem;
+}
+
+.final-groups-panel {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 1rem;
+  margin-bottom: 1rem;
+}
+
+.final-groups-panel__section {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.9rem;
+}
+
+.final-groups-panel__title {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0 0 0.75rem;
+  font-size: 1rem;
+}

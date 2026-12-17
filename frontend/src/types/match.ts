@@ -32,7 +32,7 @@ export interface Match {
   status_display: string
   bracket: 'winners' | 'consolation' | 'third_place' | 'group'
   bracket_display: string
-  group: '' | '5-8' | '9-16' | 'third'
+  group: string
   next_match: number | null
   next_slot: number | null
   loser_next_match: number | null

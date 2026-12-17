@@ -76,8 +76,11 @@ export function TournamentBracketPage() {
   // Doubles seeding state: regId → { seed, pairId }
   const [pairSeeds, setPairSeeds] = useState<Record<number, string>>({})
   const [pairIds, setPairIds] = useState<Record<number, string>>({})
+  // Итоговый турнир: regId → группа A/B
+  const [groupNames, setGroupNames] = useState<Record<number, string>>({})
 
   const [savingSeeds, setSavingSeeds] = useState(false)
+  const [savingGroups, setSavingGroups] = useState(false)
   const [generating, setGenerating] = useState(false)
   const [scheduling, setScheduling] = useState(false)
   const [onlySeeded, setOnlySeeded] = useState(false)
@@ -118,14 +121,17 @@ export function TournamentBracketPage() {
     const s: Record<number, string> = {}
     const ps: Record<number, string> = {}
     const pi: Record<number, string> = {}
+    const groups: Record<number, string> = {}
     regs.forEach(r => {
       s[r.id] = r.seed !== null ? String(r.seed) : ''
       ps[r.id] = r.seed !== null ? String(r.seed) : ''
       pi[r.id] = r.pair_id !== null ? String(r.pair_id) : ''
+      groups[r.id] = r.group_name ?? ''
     })
     setSeeds(s)
     setPairSeeds(ps)
     setPairIds(pi)
+    setGroupNames(groups)
   }
 
   function sortedRegs(regs: Registration[]) {
@@ -181,21 +187,75 @@ export function TournamentBracketPage() {
     }
   }
 
+  async function handleSaveGroups() {
+    setSavingGroups(true)
+    try {
+      await Promise.all(
+        registrations.map(r => (
+          registrationsApi.update(r.id, { group_name: groupNames[r.id] ?? '' })
+        )),
+      )
+      await reloadRegs()
+    } catch {
+      alert('Не удалось сохранить составы групп.')
+    } finally {
+      setSavingGroups(false)
+    }
+  }
+
   async function handleGenerate() {
-    if (tournament?.format === 'double_elim' && matches.length > 0) {
+    if (
+      matches.length > 0
+      && (
+        tournament?.format === 'double_elim'
+        || tournament?.format === 'group_playoff'
+        || tournament?.format === 'year_final'
+      )
+    ) {
       const ok = confirm(
-        'Перегенерировать сетку? Все матчи, включая результаты, будут удалены.',
+        tournament?.format === 'year_final'
+          ? 'Перегенерировать итоговый турнир? Все матчи, включая результаты, будут удалены.'
+          : tournament?.format === 'group_playoff'
+            ? 'Перегенерировать группы и плей-офф? Все матчи, включая результаты, будут удалены.'
+            : 'Перегенерировать сетку? Все матчи, включая результаты, будут удалены.',
       )
       if (!ok) return
     }
     setGenerating(true)
     setGenError(null)
     try {
-      const newMatches = await tournamentsApi.generateBracket(numId, { only_seeded: onlySeeded })
+      const pairIds = new Set(
+        registrations
+          .map(registration => registration.pair_id)
+          .filter((pairId): pairId is number => pairId !== null),
+      )
+      const participantSlots = tournament?.kind === 'doubles'
+        ? (pairIds.size || Math.ceil(registrations.length / 2))
+        : registrations.length
+      const newMatches = await tournamentsApi.generateBracket(numId, {
+        only_seeded: onlySeeded,
+        allow_empty: tournament?.format === 'year_final'
+          ? participantSlots < 12
+          : participantSlots < 2,
+      })
       setMatches(Array.isArray(newMatches) ? newMatches : [])
     } catch (err: unknown) {
       const e = err as { data?: { detail?: string } }
       setGenError(e.data?.detail ?? 'Не удалось сгенерировать сетку.')
+    } finally {
+      setGenerating(false)
+    }
+  }
+
+  async function handleFillPlayoff() {
+    setGenerating(true)
+    setGenError(null)
+    try {
+      const updated = await tournamentsApi.fillPlayoff(numId)
+      setMatches(updated)
+    } catch (err: unknown) {
+      const e = err as { data?: { detail?: string } }
+      setGenError(e.data?.detail ?? 'Не удалось заполнить плей-офф.')
     } finally {
       setGenerating(false)
     }
@@ -206,7 +266,12 @@ export function TournamentBracketPage() {
     setGenError(null)
     setScheduleMessage(null)
     try {
-      const result = await tournamentsApi.generateSchedule(numId)
+      const allTbd = matches.length > 0 && matches.every(match => (
+        !match.player1 && !match.player2
+      ))
+      const result = await tournamentsApi.generateSchedule(numId, {
+        allow_tbd: allTbd,
+      })
       setMatches(result.matches)
       setScheduleMessage(result.message)
     } catch (err: unknown) {
@@ -356,6 +421,21 @@ export function TournamentBracketPage() {
     .filter(match => !match.is_historical && match.scheduled_at)
     .sort((a, b) => new Date(a.scheduled_at!).getTime() - new Date(b.scheduled_at!).getTime())
   const fmt = tournament.format
+  const isGroupPlayoff = fmt === 'group_playoff'
+  const isYearFinal = fmt === 'year_final'
+  const groupMatches = matches.filter(match => match.bracket === 'group')
+  const playoffMatches = matches.filter(match => (
+    match.bracket === 'winners' || match.bracket === 'third_place'
+  ))
+  const groupCount = Math.max(tournament.group_count ?? 3, 1)
+  const expectedPlayoffCount = Math.max(
+    groupCount * (tournament.group_advance ?? 2) + (tournament.playoff_wildcards ?? 0),
+    2,
+  )
+  const playoffSize = Math.pow(2, Math.ceil(Math.log2(expectedPlayoffCount)))
+  const hasUnfinishedGroupMatches = groupMatches.some(match => (
+    match.status !== 'finished' && match.status !== 'walkover'
+  ))
 
   return (
     <div className="bracket-page">
@@ -368,64 +448,110 @@ export function TournamentBracketPage() {
       </div>
 
       {/* ── Seeding panel (editors only; для сетки с подвалом посев автоматический) ── */}
-      {canEdit && registrations.length > 0 && fmt !== 'double_elim' && (
+      {canEdit && (registrations.length > 0 || isGroupPlayoff || isYearFinal) && fmt !== 'double_elim' && (
         <section className="bracket-section">
           <h2 className="section-title">
-            {isDoubles ? 'Пары и посевы' : 'Посевы участников'}
+            {isYearFinal
+              ? 'Составы групп'
+              : registrations.length === 0
+                ? 'Группы и плей-офф'
+                : (isDoubles ? 'Пары и посевы' : 'Посевы участников')}
           </h2>
 
-          <p className="seed-hint">
-            Перетащите строки, чтобы изменить порядок посева, или введите номера вручную.
-          </p>
-
-          {isDoubles ? (
-            <DoubleSeedingPanel
+          {isYearFinal && registrations.length > 0 && (
+            <FinalGroupAssignPanel
               registrations={registrations}
-              pairSeeds={pairSeeds}
-              pairIds={pairIds}
-              dragPairIndex={dragPairIndex}
-              onSeedChange={(id, v) => setPairSeeds(prev => ({ ...prev, [id]: v }))}
-              onPairChange={(id, v) => setPairIds(prev => ({ ...prev, [id]: v }))}
-              onPairReorder={handlePairReorder}
-              onDragPairIndexChange={setDragPairIndex}
-            />
-          ) : (
-            <SingleSeedingPanel
-              registrations={registrations}
-              seeds={seeds}
-              dragSeedIndex={dragSeedIndex}
-              onSeedChange={(id, v) => setSeeds(prev => ({ ...prev, [id]: v }))}
-              onSeedReorder={handleSeedReorder}
-              onDragSeedIndexChange={setDragSeedIndex}
+              groupNames={groupNames}
+              onChange={(id, value) => setGroupNames(prev => ({ ...prev, [id]: value }))}
             />
           )}
 
+          {!isYearFinal && registrations.length > 0 && (
+            <>
+              <p className="seed-hint">
+                Перетащите строки, чтобы изменить порядок посева, или введите номера вручную.
+              </p>
+
+              {isDoubles ? (
+                <DoubleSeedingPanel
+                  registrations={registrations}
+                  pairSeeds={pairSeeds}
+                  pairIds={pairIds}
+                  dragPairIndex={dragPairIndex}
+                  onSeedChange={(id, v) => setPairSeeds(prev => ({ ...prev, [id]: v }))}
+                  onPairChange={(id, v) => setPairIds(prev => ({ ...prev, [id]: v }))}
+                  onPairReorder={handlePairReorder}
+                  onDragPairIndexChange={setDragPairIndex}
+                />
+              ) : (
+                <SingleSeedingPanel
+                  registrations={registrations}
+                  seeds={seeds}
+                  dragSeedIndex={dragSeedIndex}
+                  onSeedChange={(id, v) => setSeeds(prev => ({ ...prev, [id]: v }))}
+                  onSeedReorder={handleSeedReorder}
+                  onDragSeedIndexChange={setDragSeedIndex}
+                />
+              )}
+            </>
+          )}
+
+          {isGroupPlayoff && (
+            <p className="seed-hint">
+              {groupCount} групп(ы), из каждой выходят {tournament.group_advance ?? 2};
+              дополнительно лучших — {tournament.playoff_wildcards ?? 0}.
+              Сетку можно создать даже без заявок — слоты будут TBD.
+            </p>
+          )}
+
+          {isYearFinal && (
+            <p className="seed-hint">
+              Итоговый турнир: 6 мужчин + 6 женщин. У каждого пола две группы A/B,
+              затем два полуфинала и финал. Матча за 3-е место нет.
+              Сетку можно создать даже без заявок — слоты будут TBD.
+            </p>
+          )}
+
           <div className="bracket-actions">
-            <button
-              type="button" className="btn btn-ghost"
-              onClick={isDoubles ? handleSavePairs : handleSaveSeeds}
-              disabled={savingSeeds}
-            >
-              {savingSeeds ? 'Сохранение…' : (isDoubles ? 'Сохранить пары' : 'Сохранить посевы')}
-            </button>
+            {registrations.length > 0 && (
+              <button
+                type="button" className="btn btn-ghost"
+                onClick={isYearFinal
+                  ? handleSaveGroups
+                  : isDoubles ? handleSavePairs : handleSaveSeeds}
+                disabled={isYearFinal ? savingGroups : savingSeeds}
+              >
+                {isYearFinal
+                  ? (savingGroups ? 'Сохранение…' : 'Сохранить группы')
+                  : savingSeeds
+                    ? 'Сохранение…'
+                    : (isDoubles ? 'Сохранить пары' : 'Сохранить посевы')}
+              </button>
+            )}
             <button
               type="button" className="btn btn-primary"
               onClick={handleGenerate}
-              disabled={generating || registrations.length < 2}
+              disabled={generating || (!isGroupPlayoff && !isYearFinal && registrations.length < 2)}
             >
-              {generating ? 'Генерация…' : 'Сгенерировать сетку'}
+              {generating
+                ? 'Генерация…'
+                : isYearFinal
+                  ? 'Создать группы и плей-офф'
+                  : isGroupPlayoff
+                    ? 'Создать группы и плей-офф'
+                    : 'Сгенерировать сетку'}
             </button>
           </div>
           {genError && <p className="form-error-global" style={{ marginTop: '0.5rem' }}>{genError}</p>}
         </section>
       )}
 
-      {registrations.length === 0 && (
+      {registrations.length === 0 && !isGroupPlayoff && !isYearFinal && (
         <p className="state-msg">Нет зарегистрированных игроков.</p>
       )}
 
       {/* ── Bracket display ── */}
-      {matches.length > 0 && (
+      {(matches.length > 0 || isGroupPlayoff || isYearFinal) && (
         <section className="bracket-section bracket-print">
           <div className="bracket-print__header">
             <h1>{tournament.name}</h1>
@@ -489,6 +615,20 @@ export function TournamentBracketPage() {
               {scheduling ? 'Составление…' : 'Составить расписание на день'}
             </button>
           )}
+          {canEdit && (isGroupPlayoff || isYearFinal) && groupMatches.length > 0 && (
+            <button
+              type="button"
+              className="btn btn-ghost"
+              style={{ marginBottom: '0.75rem', marginLeft: '0.5rem' }}
+              disabled={generating || hasUnfinishedGroupMatches}
+              onClick={handleFillPlayoff}
+              title={hasUnfinishedGroupMatches
+                ? 'Сначала завершите все матчи группового этапа'
+                : 'Расставить участников плей-офф по итогам групп'}
+            >
+              {generating ? 'Заполнение…' : 'Заполнить плей-офф по группам'}
+            </button>
+          )}
           {scheduleMessage && (
             <p className="seed-hint" style={{ marginTop: '-0.25rem' }}>{scheduleMessage}</p>
           )}
@@ -516,6 +656,24 @@ export function TournamentBracketPage() {
               printTitle={tournament.name}
               printMeta={`${tournament.start_date}${tournament.end_date ? ` — ${tournament.end_date}` : ''}${tournament.location ? ` · ${tournament.location}` : ''}`}
               editable={canEdit}
+            />
+          ) : fmt === 'year_final' ? (
+            <YearFinalView
+              matches={matches}
+              registrations={registrations}
+              editable={canEdit}
+              onMove={handleBracketMove}
+            />
+          ) : fmt === 'group_playoff' ? (
+            <GroupPlayoffView
+              groupMatches={groupMatches}
+              playoffMatches={playoffMatches}
+              registrations={registrations}
+              isDoubles={isDoubles}
+              editable={canEdit}
+              onMove={handleBracketMove}
+              groupCount={groupCount}
+              playoffSize={playoffSize}
             />
           ) : fmt === 'round_robin' ? (
             <RoundRobinView
@@ -572,7 +730,7 @@ export function TournamentBracketPage() {
         </section>
       )}
 
-      {matches.length === 0 && registrations.length >= 2 && (
+      {matches.length === 0 && registrations.length >= 2 && !isGroupPlayoff && !isYearFinal && (
         <div className="empty-state" style={{ marginTop: '1rem' }}>
           <p>Сетка ещё не сгенерирована.</p>
           {canEdit && fmt === 'double_elim' && (
@@ -794,26 +952,360 @@ function DoubleSeedingPanel({
   )
 }
 
+// ── Групповой этап + плей-офф ─────────────────────────────────────────────────
+
+function groupStandings(matches: Match[], isDoubles: boolean) {
+  type Row = {
+    key: string
+    label: string
+    wins: number
+    losses: number
+    setsWon: number
+    setsLost: number
+    gamesWon: number
+    gamesLost: number
+  }
+  const rows = new Map<string, Row>()
+
+  function sideInfo(match: Match, side: 1 | 2) {
+    const captain = side === 1 ? match.player1_detail : match.player2_detail
+    if (!captain) return null
+    const partner = side === 1 ? match.pair1_player2_detail : match.pair2_player2_detail
+    const key = isDoubles
+      ? `${captain.id}-${partner?.id ?? ''}`
+      : String(captain.id)
+    return { key, label: pairLabel(match, side), captainId: captain.id }
+  }
+
+  matches.forEach(match => {
+    const side1 = sideInfo(match, 1)
+    const side2 = sideInfo(match, 2)
+    if (!side1 || !side2) return
+    for (const side of [side1, side2]) {
+      if (!rows.has(side.key)) {
+        rows.set(side.key, {
+          key: side.key,
+          label: side.label,
+          wins: 0,
+          losses: 0,
+          setsWon: 0,
+          setsLost: 0,
+          gamesWon: 0,
+          gamesLost: 0,
+        })
+      }
+    }
+    const row1 = rows.get(side1.key)!
+    const row2 = rows.get(side2.key)!
+    if (match.status === 'finished' || match.status === 'walkover') {
+      if (match.winner === side1.captainId) {
+        row1.wins += 1
+        row2.losses += 1
+      } else if (match.winner === side2.captainId) {
+        row2.wins += 1
+        row1.losses += 1
+      }
+    }
+    for (const [home, away] of [
+      [match.set1_home, match.set1_away],
+      [match.set2_home, match.set2_away],
+      [match.set3_home, match.set3_away],
+    ]) {
+      if (home === null || away === null) continue
+      row1.gamesWon += home
+      row1.gamesLost += away
+      row2.gamesWon += away
+      row2.gamesLost += home
+      if (home > away) {
+        row1.setsWon += 1
+        row2.setsLost += 1
+      } else if (away > home) {
+        row2.setsWon += 1
+        row1.setsLost += 1
+      }
+    }
+  })
+
+  return [...rows.values()]
+    .map(row => ({
+      ...row,
+      setDiff: row.setsWon - row.setsLost,
+      gameDiff: row.gamesWon - row.gamesLost,
+      points: row.wins * 2,
+    }))
+    .sort((a, b) => (
+      b.wins - a.wins
+      || b.setDiff - a.setDiff
+      || b.gameDiff - a.gameDiff
+      || a.label.localeCompare(b.label, 'ru')
+    ))
+}
+
+function GroupStageView({
+  matches, isDoubles, editable, onMove, groupCount,
+}: {
+  matches: Match[]
+  isDoubles: boolean
+  editable: boolean
+  onMove: (from: BracketSlot, to: BracketTarget) => Promise<void>
+  groupCount: number
+}) {
+  const labels = [...new Set([
+    ...Array.from({ length: groupCount }, (_, index) => String.fromCharCode(65 + index)),
+    ...matches.map(match => match.group).filter(Boolean),
+  ])].sort()
+
+  return (
+    <div className="group-stage">
+      {labels.map(label => {
+        const groupMatches = matches.filter(match => match.group === label)
+        const rows = groupStandings(groupMatches, isDoubles)
+        const rounds = [...new Set(groupMatches.map(match => match.round_number))]
+          .sort((a, b) => a - b)
+        return (
+          <section className="group-card" key={label}>
+            <h3 className="group-card__title">Группа {label}</h3>
+            <table className="table group-table">
+              <thead>
+                <tr>
+                  <th className="col-num">#</th>
+                  <th>{isDoubles ? 'Пара' : 'Игрок'}</th>
+                  <th className="col-num">В</th>
+                  <th className="col-num">П</th>
+                  <th className="col-num">Сеты</th>
+                  <th className="col-num">Очки</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.length > 0 ? rows.map((row, index) => (
+                  <tr key={row.key}>
+                    <td className="col-num col-secondary">{index + 1}</td>
+                    <td className="col-name">{row.label}</td>
+                    <td className="col-num">{row.wins}</td>
+                    <td className="col-num col-secondary">{row.losses}</td>
+                    <td className="col-num col-secondary">{row.setDiff > 0 ? `+${row.setDiff}` : row.setDiff}</td>
+                    <td className="col-num"><strong>{row.points}</strong></td>
+                  </tr>
+                )) : (
+                  <tr>
+                    <td colSpan={6} className="col-secondary">Нет участников</td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+            {groupMatches.length > 0 ? (
+              <div className="group-matches">
+                {rounds.map(round => (
+                  <div className="rr-round" key={round}>
+                    <div className="rr-round__title">Тур {round}</div>
+                    <div className="rr-round__matches">
+                      {groupMatches
+                        .filter(match => match.round_number === round)
+                        .map(match => (
+                          <MatchCard
+                            key={match.id}
+                            match={match}
+                            isDoubles={isDoubles}
+                            editable={editable && isMatchEditable(match)}
+                            onMove={onMove}
+                          />
+                        ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="seed-hint">Матчи группы появятся после генерации.</p>
+            )}
+          </section>
+        )
+      })}
+    </div>
+  )
+}
+
+function GroupPlayoffView({
+  groupMatches, playoffMatches, registrations, isDoubles, editable, onMove,
+  groupCount, playoffSize,
+}: {
+  groupMatches: Match[]
+  playoffMatches: Match[]
+  registrations: Registration[]
+  isDoubles: boolean
+  editable: boolean
+  onMove: (from: BracketSlot, to: BracketTarget) => Promise<void>
+  groupCount: number
+  playoffSize: number
+}) {
+  return (
+    <div className="group-playoff">
+      <GroupStageView
+        matches={groupMatches}
+        isDoubles={isDoubles}
+        editable={editable}
+        onMove={onMove}
+        groupCount={groupCount}
+      />
+      <div className="group-playoff__bracket">
+        <h3 className="group-card__title">Плей-офф</h3>
+        <SingleElimView
+          matches={playoffMatches}
+          registrations={registrations}
+          isDoubles={isDoubles}
+          editable={editable}
+          onMove={onMove}
+          sizeOverride={playoffSize}
+        />
+        {playoffMatches.length === 0 && (
+          <p className="seed-hint">
+            Пустая сетка плей-офф. Нажмите «Создать группы и плей-офф», чтобы
+            сохранить её и получить возможность составить расписание.
+          </p>
+        )}
+      </div>
+    </div>
+  )
+}
+
+// ── Итоговый турнир: 6 мужчин + 6 женщин ─────────────────────────────────────
+
+function FinalGroupAssignPanel({
+  registrations, groupNames, onChange,
+}: {
+  registrations: Registration[]
+  groupNames: Record<number, string>
+  onChange: (registrationId: number, value: string) => void
+}) {
+  const sections: Array<{ gender: 'male' | 'female'; title: string }> = [
+    { gender: 'male', title: 'Мужчины' },
+    { gender: 'female', title: 'Женщины' },
+  ]
+
+  return (
+    <div className="final-groups-panel">
+      {sections.map(section => {
+        const rows = registrations
+          .filter(reg => reg.player_detail.gender === section.gender)
+          .sort((a, b) => (
+            a.player_detail.last_name.localeCompare(b.player_detail.last_name, 'ru')
+          ))
+        return (
+          <div className="final-groups-panel__section" key={section.gender}>
+            <h3 className="final-groups-panel__title">
+              {section.title}
+              <span className="section-count">{rows.length} / 6</span>
+            </h3>
+            {rows.length === 0 ? (
+              <p className="seed-hint">Нет участников.</p>
+            ) : (
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>Участник</th>
+                    <th>Группа</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.map(reg => (
+                    <tr key={reg.id}>
+                      <td className="col-name">
+                        {reg.player_detail.last_name} {reg.player_detail.first_name}
+                      </td>
+                      <td>
+                        <select
+                          className="filter-select"
+                          value={groupNames[reg.id] ?? reg.group_name ?? ''}
+                          onChange={event => onChange(reg.id, event.target.value)}
+                        >
+                          <option value="">— не выбрана —</option>
+                          <option value="A">Группа A</option>
+                          <option value="B">Группа B</option>
+                        </select>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
+function YearFinalView({
+  matches, registrations, editable, onMove,
+}: {
+  matches: Match[]
+  registrations: Registration[]
+  editable: boolean
+  onMove: (from: BracketSlot, to: BracketTarget) => Promise<void>
+}) {
+  const genders: Array<{ key: 'male' | 'female'; title: string }> = [
+    { key: 'male', title: 'Мужчины' },
+    { key: 'female', title: 'Женщины' },
+  ]
+
+  return (
+    <div className="year-final">
+      {genders.map(gender => {
+        const groupMatches = matches.filter(match => (
+          match.gender_type === gender.key && match.bracket === 'group'
+        ))
+        const playoffMatches = matches.filter(match => (
+          match.gender_type === gender.key && match.bracket === 'winners'
+        ))
+        return (
+          <section className="year-final__gender" key={gender.key}>
+            <h2 className="year-final__title">{gender.title}</h2>
+            <GroupStageView
+              matches={groupMatches}
+              isDoubles={false}
+              editable={editable}
+              onMove={onMove}
+              groupCount={2}
+            />
+            <div className="year-final__playoff">
+              <h3 className="group-card__title">Полуфиналы и финал</h3>
+              <SingleElimView
+                matches={playoffMatches}
+                registrations={registrations}
+                isDoubles={false}
+                editable={editable}
+                onMove={onMove}
+                sizeOverride={4}
+              />
+            </div>
+          </section>
+        )
+      })}
+    </div>
+  )
+}
+
 // ── Single/Double elimination bracket ─────────────────────────────────────────
 
 const SLOT_PX = 90
 
 function SingleElimView({
-  matches, registrations, isDoubles, editable, onMove,
+  matches, registrations, isDoubles, editable, onMove, sizeOverride,
 }: {
   matches: Match[]
   registrations: Registration[]
   isDoubles: boolean
   editable: boolean
   onMove: (from: BracketSlot, to: BracketTarget) => Promise<void>
+  sizeOverride?: number
 }) {
   const n = isDoubles
     ? buildPairs(registrations).length
     : registrations.length
 
-  if (n < 2) return null
+  if (n < 2 && !sizeOverride) return null
 
-  const bracketSize = Math.pow(2, Math.ceil(Math.log2(Math.max(n, 2))))
+  const bracketSize = sizeOverride
+    ?? Math.pow(2, Math.ceil(Math.log2(Math.max(n, 2))))
   const totalRounds = Math.log2(bracketSize)
 
   function roundLabel(round: number): string {

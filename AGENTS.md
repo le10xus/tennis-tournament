@@ -165,6 +165,58 @@ python manage.py migrate
 - Postgres — отдельный сервис (локально compose, в Amvera — managed)
 - Env — по `.env.example`; `DJANGO_SECRET_KEY` и `POSTGRES_PASSWORD` — только в секретах
 
+### Amvera (2026-11-07)
+
+- Приложение: `tennis-tour`, регион `Miami-0`, сайт
+  `https://tennis-tour-le10xus.mia0.amvera.tech`.
+- БД: managed PostgreSQL `tournamentdb`, внутренний хост `cnpg-tournamentdb-rw:5432`,
+  БД/пользователь `tennis`. Пароль — в Amvera → PostgreSQL → «Конфигурация»;
+  в репозитории его нет.
+- Деплой: GitHub `le10xus/tennis-tournament`, ветка `main`; Amvera собирает
+  Docker-образ и перезапускает контейнер. Последний deploy-коммит `c13f8d7`.
+- `amvera.yml` → `run.persistenceMount: /app/backend/media`: постоянное хранилище
+  Amvera монтируется прямо в `MEDIA_ROOT`. Без него фото живут только в контейнере
+  и исчезают при пересборке.
+- `backend/core/management/commands/fetch_media.py` + `backend/core/data/media_manifest.json`
+  (118 путей) догружают отсутствующие фото с `media.githubusercontent.com`
+  (Git LFS). Вызывается из `entrypoint.sh` **до** Gunicorn: на чистом хранилище
+  старт занимает ~2 минуты, сайт в это время отдаёт `503`. Это нормально.
+  Проверка: `GET /media/tournaments/photos/kubok-8-marta-1.jpg` → 200.
+- Полный дамп локальной БД восстановлен в Amvera 2026-11-07: 20 турниров,
+  218 игроков, 499 матчей, 144 фото, 205 пользователей. Для заливки временно
+  включался внешний домен PostgreSQL; после восстановления **выключен**.
+- ⚠️ Дамп снимать только внутри контейнера:
+  `docker exec tennis_db pg_dump ... -f /tmp/file.sql`, затем `docker cp`.
+  PowerShell `>` пишет UTF-16 и портит кириллицу. Перед заливкой в psql 16
+  удалить строки `\restrict` / `\unrestrict` (команды psql 17).
+- Бэкап-пакет (не в Git): `tennis_backup_clean.sql`, `media.zip` (118 фото),
+  `media_manifest.json`, `README_RESTORE.md` — в
+  `C:\Users\Лика\AppData\Local\Temp\opencode\tennis-backup`.
+
+### Локальный запуск (2026-11-19)
+
+- Python на этой машине **не установлен** (в PATH только заглушка Microsoft Store),
+  поэтому backend запускается Docker-образом, а не через `.venv`.
+- БД: `docker compose up -d db` → контейнер `tennis_db`, порт **5433**.
+- Сборка и запуск:
+  ```powershell
+  docker build -t tennis-tournament:local .
+  docker run -d --name tennis_app_local --network tennis-tournament_default `
+    -p 8080:8000 --env-file .env -e POSTGRES_HOST=db -e POSTGRES_PORT=5432 `
+    -v "C:\Project\tennis-tournament\backend\media:/app/backend/media" `
+    tennis-tournament:local
+  ```
+  Внутри контейнера `POSTGRES_HOST=localhost` не работает — только `db` (алиас
+  контейнера `tennis_db` в сети `tennis-tournament_default`).
+- Порт **8000 занят** другим проектом (`demo-booking-app`), поэтому локальный
+  tennis-tournament поднимается на **http://localhost:8080**.
+- ⚠️ `backend/entrypoint.sh` должен быть с **LF**, не CRLF. При CRLF контейнер
+  падает с `exec ./entrypoint.sh: no such file or directory`. Исправление:
+  `[IO.File]::WriteAllText($p, ([IO.File]::ReadAllText($p) -replace "`r`n","`n"), ...)`.
+- После `git pull` (2026-11-19, HEAD `84f7208`) применены миграции
+  `0030_match_statistics` и `0031_match_statistics_url`; локальные данные:
+  20 турниров, 218 игроков, 499 матчей.
+
 ## Данные игроков (NTRP, очки, город)
 
 Источник — Google Sheets лиги, 4 таблицы: М/Ж × одиночный/парный. Выжимка лежит в
@@ -471,6 +523,41 @@ python manage.py migrate
   по `round_number` + `slot_index`; CSS растягивает колонки по высоте, поэтому
   раунды выглядят как сетка. Для `double_elim` (16 участников) используется
   `DoubleElimBracket.tsx`.
+- **Генерация группового этапа + плей-офф (2026-11-19):**
+  - `Tournament.format = "group_playoff"`, новые поля `group_count` (по умолчанию 3),
+    `group_advance` (2) и `playoff_wildcards` (0), миграция `0032`.
+  - `POST /api/tournaments/{id}/generate_bracket/` с `allow_empty: true` создаёт
+    группы и пустую сетку плей-офф даже без заявок (все стороны TBD).
+    Для 16 пар/игроков и 3 групп — 35 матчей групп + 7 матчей плей-офф + матч
+    за 3-е место.
+  - Участники распределяются по группам «змейкой»; внутри группы — round-robin,
+    `bracket="group"`, `group="A"/"B"/"C"`. Плей-офф — обычная олимпийка
+    (`winners`), пока с TBD.
+  - `POST /api/tournaments/{id}/fill_playoff/` заполняет плей-офф по таблицам групп
+    (победы → разница сетов → разница геймов), добавляя лучших по `playoff_wildcards`;
+    требует завершения всех групповых матчей.
+  - `generate_schedule` принимает `allow_tbd: true` — можно разложить пустые
+    матчи по кортам до заявок. `schedule_template` и раньше работал с TBD.
+  - В UI `TournamentFormPage` появились настройки групп; `TournamentBracketPage`
+    рисует таблицы групп и пустую сетку плей-офф до генерации.
+  - **`max_players` для парного турнира — число ПАР, не игроков.** Проверки
+    16 пар (32 игрока) и 17-й пары — в `core/tests/test_group_playoff.py`.
+- **Итоговый турнир (2026-12-17):** `Tournament.format = "year_final"`,
+  подпись «Итоговый турнир». Один турнир на 6 мужчин + 6 женщин
+  (`gender_type="mixed"`, `max_players=12`; пол и лимит нормализуются в
+  `TournamentSerializer.validate`). Лимит — по 6 каждого пола (проверяется в
+  `TournamentRegistrationSerializer` и `_approve`).
+  - `TournamentRegistration.group_name` (`A`/`B`, миграция `0033`) — ручное
+    распределение по группам; в UI `TournamentBracketPage` панель «Составы групп».
+  - `generate_bracket` с `allow_empty` создаёт у каждого пола 2 группы A/B
+    (round-robin; для 6+6 — 12 групповых матчей) и сетку из 2 полуфиналов +
+    финала на пол (всего 6 матчей плей-офф). **Матча за 3-е место нет.**
+  - `fill_playoff` для `year_final` заполняет полуфиналы по топ-2 из каждой
+    группы каждого пола; пары — A1/B2 и B1/A2, финал заполняется победителями.
+  - `Match.gender_type` в итоговом хранит пол матча (`male`/`female`), а не
+    `mixed`; `MatchSerializer.validate` это сохраняет.
+  - Пустая сетка и расписание TBD доступны до заявок; тесты —
+    `core/tests/test_year_final.py`.
 - Подвал на 16 участников (как на печатных сетках 62/51/50/60): **раунд 1 подвала =
   13–16** (пары проигравших 1/8), **раунд 2 подвала = 9–12** (победители 1-го
   раунда против проигравших 1/4). В `DoubleElimBracket` колонки идут в порядке

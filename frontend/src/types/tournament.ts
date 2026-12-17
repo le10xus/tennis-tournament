@@ -47,6 +47,9 @@ export interface Tournament {
   location: string
   description: string
   max_players: number
+  group_count: number
+  group_advance: number
+  playoff_wildcards: number
   courts: number
   match_duration_minutes: number
   saturday_start_time: string
@@ -107,6 +110,9 @@ export interface TournamentFormData {
   location: string
   description: string
   max_players: number
+  group_count: number
+  group_advance: number
+  playoff_wildcards: number
   courts: number
   match_duration_minutes: number
   saturday_start_time: string

@@ -113,8 +113,32 @@ DJANGO_SECURE_HSTS_SECONDS=31536000
 ```
 
 HSTS включайте только после проверки HTTPS и домена. При каждом старте
-контейнер выполняет миграции и `collectstatic`, затем запускает Gunicorn на
-порту 8000. После первого деплоя создайте администратора через консоль:
+контейнер выполняет миграции, `fetch_media`, `collectstatic`, затем запускает
+Gunicorn на порту 8000.
+
+Фото турниров лежат в `backend/media`. В `amvera.yml` задано постоянное
+хранилище:
+
+```yaml
+run:
+  containerPort: 8000
+  persistenceMount: /app/backend/media
+```
+
+Если хранилище пустое, `python manage.py fetch_media` скачивает 118 файлов
+из Git LFS (`media_manifest.json`) с `media.githubusercontent.com`. На чистом
+контейнере это занимает около двух минут — сайт в это время отдаёт `503`.
+Файлы можно также загрузить вручную в Amvera → Data → `tournaments/photos`.
+Проверка: `https://<домен>/media/tournaments/photos/kubok-8-marta-1.jpg`.
+
+Полный SQL-дамп базы восстанавливается через временный внешний домен
+PostgreSQL (Amvera → PostgreSQL → «Домены»). После восстановления внешний
+домен нужно выключить: приложение ходит на внутренний `cnpg-tournamentdb-rw`.
+Дамп снимайте только внутри контейнера (`pg_dump -f /tmp/...` + `docker cp`):
+PowerShell `>` пишет UTF-16 и ломает кириллицу. Перед заливкой в psql 16
+удалите строки `\restrict` / `\unrestrict`.
+
+После первого деплоя создайте администратора через консоль:
 
 ```bash
 python manage.py createsuperuser

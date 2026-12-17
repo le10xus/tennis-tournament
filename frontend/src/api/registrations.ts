@@ -44,6 +44,7 @@ export interface Registration {
   is_current_user: boolean
   registered_at: string
   seed: number | null
+  group_name: string
   pair_id: number | null
   wildcard: boolean
   age_ok: boolean
@@ -87,6 +88,8 @@ export const registrationsApi = {
   updateSeed: (registrationId: number, seed: number | null) =>
     http.patch<Registration>(`/registrations/${registrationId}/`, { seed }),
 
-  update: (registrationId: number, data: Partial<{ seed: number | null; pair_id: number | null }>) =>
-    http.patch<Registration>(`/registrations/${registrationId}/`, data),
+  update: (
+    registrationId: number,
+    data: Partial<{ seed: number | null; pair_id: number | null; group_name: string }>,
+  ) => http.patch<Registration>(`/registrations/${registrationId}/`, data),
 }

@@ -561,7 +561,7 @@ export function TournamentPage() {
               {tournament.status_display}
             </span>
           </InfoRow>
-          <InfoRow label="Категория"><span>{categoryLabel(tournament.kind, tournament.gender_type)}</span></InfoRow>
+          <InfoRow label="Категория"><span>{categoryLabel(tournament.kind, tournament.gender_type, tournament.format)}</span></InfoRow>
           {ratingLimit && <InfoRow label="Рейтинг"><span>{ratingLimit}</span></InfoRow>}
           <InfoRow label="Формат"><span>{tournament.format_display}</span></InfoRow>
           <InfoRow label="Сеты">
@@ -573,9 +573,19 @@ export function TournamentPage() {
           <InfoRow label="Начало"><span>{tournament.start_date}</span></InfoRow>
           {tournament.end_date && <InfoRow label="Окончание"><span>{tournament.end_date}</span></InfoRow>}
           {tournament.location && <InfoRow label="Место"><span>{tournament.location}</span></InfoRow>}
-          <InfoRow label="Игроков">
+          <InfoRow label={isDoubles ? 'Пар' : 'Игроков'}>
             <span>{participantCount} / {tournament.max_players}</span>
           </InfoRow>
+          {tournament.format === 'group_playoff' && (
+            <InfoRow label="Группы">
+              <span>
+                {tournament.group_count} × выход {tournament.group_advance}
+                {tournament.playoff_wildcards > 0
+                  ? ` + ${tournament.playoff_wildcards} лучших`
+                  : ''}
+              </span>
+            </InfoRow>
+          )}
         </div>
         {tournament.description && (
           <p className="t-card__desc">{tournament.description}</p>

@@ -112,6 +112,7 @@ class TournamentSerializer(ParticipantsCountMixin, serializers.ModelSerializer):
             "status", "status_display",
             "start_date", "end_date", "location", "description",
             "max_players", "min_rating", "max_rating", "players_count",
+            "group_count", "group_advance", "playoff_wildcards",
             "courts", "match_duration_minutes",
             "saturday_start_time", "sunday_start_time",
             "set_games", "third_set_super_tiebreak",
@@ -139,6 +140,33 @@ class TournamentSerializer(ParticipantsCountMixin, serializers.ModelSerializer):
             raise serializers.ValidationError(
                 {"max_rating": "Максимальный рейтинг не может быть меньше минимального."}
             )
+        format_value = data.get("format", getattr(self.instance, "format", None))
+        if format_value == Tournament.Format.YEAR_FINAL:
+            kind = data.get("kind", getattr(self.instance, "kind", Tournament.Kind.SINGLES))
+            if kind != Tournament.Kind.SINGLES:
+                raise serializers.ValidationError(
+                    {"kind": "Итоговый турнир проводится только в одиночном разряде."}
+                )
+            data["gender_type"] = "mixed"
+            data["max_players"] = 12
+        group_count = data.get(
+            "group_count", getattr(self.instance, "group_count", 3)
+        )
+        group_advance = data.get(
+            "group_advance", getattr(self.instance, "group_advance", 2)
+        )
+        if group_count < 1:
+            raise serializers.ValidationError(
+                {"group_count": "Количество групп должно быть не меньше 1."}
+            )
+        if group_advance < 1:
+            raise serializers.ValidationError(
+                {"group_advance": "Из группы должен выходить хотя бы один участник."}
+            )
+        if group_advance > group_count * 4:
+            raise serializers.ValidationError(
+                {"group_advance": "Слишком много выходящих из группы."}
+            )
         return data
 
 
@@ -164,6 +192,7 @@ class TournamentListSerializer(ParticipantsCountMixin, serializers.ModelSerializ
             "status", "status_display",
             "start_date", "end_date", "location", "description",
             "max_players", "min_rating", "max_rating", "players_count",
+            "group_count", "group_advance", "playoff_wildcards",
             "courts", "match_duration_minutes",
             "saturday_start_time", "sunday_start_time",
             "set_games", "third_set_super_tiebreak",
@@ -212,7 +241,7 @@ class TournamentRegistrationSerializer(serializers.ModelSerializer):
             "id", "tournament", "tournament_detail",
             "player", "player_detail",
             "status", "status_display", "is_current_user",
-            "registered_at", "seed", "pair_id",
+            "registered_at", "seed", "group_name", "pair_id",
             "invited_by", "invited_by_detail",
             "wildcard", "age_ok",
             "partner",
@@ -332,12 +361,35 @@ class TournamentRegistrationSerializer(serializers.ModelSerializer):
                 {"player": "Игрок уже подал заявку на этот турнир."}
             )
 
-        approved_count = TournamentRegistration.objects.filter(
+        approved_qs = TournamentRegistration.objects.filter(
             tournament=tournament,
             status=TournamentRegistration.Status.APPROVED,
-        ).count()
+        )
+        approved_count = approved_qs.count()
         needed = len(targets)
-        if approved_count + needed > tournament.max_players:
+        if tournament.format == Tournament.Format.YEAR_FINAL:
+            gender_counts = defaultdict(int)
+            for target in targets:
+                gender_counts[target.gender] += 1
+            for gender, needed_gender in gender_counts.items():
+                already = approved_qs.filter(player__gender=gender).count()
+                if already + needed_gender > 6:
+                    raise serializers.ValidationError(
+                        {
+                            "tournament": (
+                                "В итоговом турнире может быть не более "
+                                "6 мужчин и 6 женщин."
+                            )
+                        }
+                    )
+        elif tournament.kind == Tournament.Kind.DOUBLES:
+            # max_players для пар задаёт число пар, а не игроков.
+            occupied = (approved_count + needed + 1) // 2
+            if occupied > tournament.max_players:
+                raise serializers.ValidationError(
+                    {"tournament": "В турнире нет свободных мест."}
+                )
+        elif approved_count + needed > tournament.max_players:
             raise serializers.ValidationError(
                 {"tournament": "В турнире нет свободных мест."}
             )

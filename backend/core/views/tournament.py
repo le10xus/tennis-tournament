@@ -134,6 +134,7 @@ class TournamentViewSet(ModelViewSet):
                 status=400,
             )
         only_seeded = bool(request.data.get("only_seeded"))
+        allow_empty = bool(request.data.get("allow_empty"))
         recalculate_seeds(tournament)
         regs = list(
             TournamentRegistration.objects
@@ -145,25 +146,46 @@ class TournamentViewSet(ModelViewSet):
             .order_by(F("seed").asc(nulls_last=True), "registered_at")
         )
 
-        if tournament.kind == Tournament.Kind.DOUBLES:
-            pair_counts = defaultdict(int)
-            for reg in regs:
-                if reg.pair_id is not None:
-                    pair_counts[reg.pair_id] += 1
-            if sum(1 for count in pair_counts.values() if count >= 2) < 2:
+        if not allow_empty:
+            if tournament.kind == Tournament.Kind.DOUBLES:
+                pair_counts = defaultdict(int)
+                for reg in regs:
+                    if reg.pair_id is not None:
+                        pair_counts[reg.pair_id] += 1
+                if sum(1 for count in pair_counts.values() if count >= 2) < 2:
+                    return Response(
+                        {"detail": "Нужно минимум 2 пары. Назначьте номера пар игрокам."},
+                        status=http_status.HTTP_400_BAD_REQUEST,
+                    )
+            elif len(regs) < 2:
                 return Response(
-                    {"detail": "Нужно минимум 2 пары. Назначьте номера пар игрокам."},
+                    {"detail": "Нужно минимум 2 игрока."},
                     status=http_status.HTTP_400_BAD_REQUEST,
                 )
-        elif len(regs) < 2:
-            return Response(
-                {"detail": "Нужно минимум 2 игрока."},
-                status=http_status.HTTP_400_BAD_REQUEST,
-            )
 
         Match.objects.filter(tournament=tournament).delete()
 
         already_created = False
+        if tournament.format == Tournament.Format.GROUP_PLAYOFF:
+            result = self._generate_group_playoff(
+                tournament, regs, allow_empty=allow_empty
+            )
+            if isinstance(result, Response):
+                return result
+            return Response(
+                MatchSerializer(result, many=True).data,
+                status=http_status.HTTP_201_CREATED,
+            )
+        if tournament.format == Tournament.Format.YEAR_FINAL:
+            result = self._generate_year_final(
+                tournament, regs, allow_empty=allow_empty
+            )
+            if isinstance(result, Response):
+                return result
+            return Response(
+                MatchSerializer(result, many=True).data,
+                status=http_status.HTTP_201_CREATED,
+            )
         if tournament.format == Tournament.Format.DOUBLE_ELIM:
             result = self._generate_double_elim(tournament, regs, only_seeded)
             if isinstance(result, Response):
@@ -294,6 +316,7 @@ class TournamentViewSet(ModelViewSet):
             return Response({"detail": "Нет матчей для расписания."}, status=400)
 
         reset = bool(request.data.get("reset"))
+        allow_tbd = bool(request.data.get("allow_tbd"))
         day_date = self._schedule_target(tournament, all_matches)
         today = timezone.localdate()
         if day_date < today:
@@ -321,11 +344,15 @@ class TournamentViewSet(ModelViewSet):
             for match in all_matches
             if not match.scheduled_at
             and match.status not in (Match.Status.FINISHED, Match.Status.WALKOVER)
-            and match.player1_id
-            and match.player2_id
+            and (
+                allow_tbd
+                or (match.player1_id and match.player2_id)
+            )
         ]
         ready.sort(key=lambda match: (
-            self.SCHEDULE_ORDER.get((match.bracket, match.round_number), 99),
+            0 if match.bracket == Match.Bracket.GROUP else self.SCHEDULE_ORDER.get(
+                (match.bracket, match.round_number), 99
+            ),
             match.round_number,
             match.slot_index,
         ))
@@ -414,7 +441,9 @@ class TournamentViewSet(ModelViewSet):
             if match.status not in (Match.Status.FINISHED, Match.Status.WALKOVER)
         ]
         unplayed.sort(key=lambda match: (
-            self.SCHEDULE_ORDER.get((match.bracket, match.round_number), 99),
+            0 if match.bracket == Match.Bracket.GROUP else self.SCHEDULE_ORDER.get(
+                (match.bracket, match.round_number), 99
+            ),
             match.round_number,
             match.slot_index,
         ))
@@ -640,6 +669,610 @@ class TournamentViewSet(ModelViewSet):
         return matches.exists() and not matches.exclude(
             status__in=[Match.Status.FINISHED, Match.Status.WALKOVER]
         ).exists()
+
+    # ── Групповой этап + плей-офф ───────────────────────────────────────────
+
+    @staticmethod
+    def _group_labels(count):
+        return [chr(ord("A") + index) for index in range(max(1, count))]
+
+    @staticmethod
+    def _next_power_of_two(value):
+        return 2 ** ceil(log2(max(value, 2)))
+
+    def _split_into_groups(self, participants, group_count):
+        groups = [[] for _ in range(max(group_count, 1))]
+        for index, participant in enumerate(participants):
+            cycle, position = divmod(index, len(groups))
+            if cycle % 2:
+                position = len(groups) - 1 - position
+            groups[position].append(participant)
+        return groups
+
+    def _gen_group_matches(
+        self, tournament, label, participants, placeholder=False, gender_type=None
+    ):
+        if len(participants) < 2:
+            return []
+        working = list(participants)
+        if len(working) % 2 == 1:
+            working.append(None)
+        m = len(working)
+        fixed = working[0]
+        rotating = list(working[1:])
+        matches = []
+        slot_index = 0
+        for round_num in range(1, m):
+            current = [fixed] + rotating
+            for index in range(m // 2):
+                pair_a = current[index]
+                pair_b = current[m - 1 - index]
+                # None — искусственный bye при нечётном числе участников;
+                # настоящие placeholder-участники заданы кортежем (None, None).
+                if pair_a is None or pair_b is None:
+                    continue
+                player1, partner1 = pair_a
+                player2, partner2 = pair_b
+                matches.append(Match(
+                    tournament=tournament,
+                    bracket=Match.Bracket.GROUP,
+                    group=label,
+                    gender_type=gender_type or tournament.gender_type,
+                    player1=player1,
+                    pair1_player2=partner1,
+                    player2=player2,
+                    pair2_player2=partner2,
+                    round_number=round_num,
+                    slot_index=slot_index,
+                    status=Match.Status.SCHEDULED,
+                ))
+                slot_index += 1
+            rotating = [rotating[-1]] + rotating[:-1]
+        return matches
+
+    def _generate_empty_elim(self, tournament, size):
+        """Пустая олимпийская сетка: слоты TBD, без участников."""
+        def new_match(bracket, round_number, slot_index):
+            return Match(
+                tournament=tournament,
+                bracket=bracket,
+                gender_type=tournament.gender_type,
+                round_number=round_number,
+                slot_index=slot_index,
+                status=Match.Status.SCHEDULED,
+            )
+
+        rounds = []
+        matches_in_round = max(size // 2, 1)
+        round_number = 1
+        while matches_in_round >= 1:
+            rounds.append([
+                new_match(Match.Bracket.WINNERS, round_number, index)
+                for index in range(matches_in_round)
+            ])
+            matches_in_round //= 2
+            round_number += 1
+
+        third_place = new_match(Match.Bracket.THIRD_PLACE, 1, 0)
+        all_matches = [match for rnd in rounds for match in rnd] + [third_place]
+        Match.objects.bulk_create(all_matches)
+
+        for index, round_matches in enumerate(rounds):
+            for position, match in enumerate(round_matches):
+                if index + 1 < len(rounds):
+                    match.next_match = rounds[index + 1][position // 2]
+                    match.next_slot = position % 2 + 1
+                if index == len(rounds) - 2:
+                    match.loser_next_match = third_place
+                    match.loser_next_slot = position + 1
+
+        Match.objects.bulk_update(
+            all_matches,
+            ["next_match", "next_slot", "loser_next_match", "loser_next_slot"],
+        )
+        return all_matches
+
+    def _generate_group_playoff(self, tournament, regs, allow_empty=False):
+        participants = self._participants(tournament, regs)
+        placeholder = len(participants) < 2
+        if placeholder and not allow_empty:
+            return Response(
+                {"detail": "Нужно минимум 2 участника."},
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+        if placeholder:
+            capacity = max(int(tournament.max_players or 0), 2)
+            participants = [(None, None)] * capacity
+
+        group_count = max(int(tournament.group_count or 1), 1)
+        groups = self._split_into_groups(participants, group_count)
+        labels = self._group_labels(group_count)
+
+        group_matches = []
+        for label, group in zip(labels, groups):
+            group_matches.extend(
+                self._gen_group_matches(
+                    tournament, label, group, placeholder=placeholder
+                )
+            )
+        if group_matches:
+            Match.objects.bulk_create(group_matches)
+
+        advance = max(int(tournament.group_advance or 1), 1)
+        wildcards = max(int(tournament.playoff_wildcards or 0), 0)
+        qualifier_count = group_count * advance + wildcards
+        if not placeholder:
+            qualifier_count = min(qualifier_count, len(participants))
+        qualifier_count = max(qualifier_count, 2)
+
+        playoff_matches = self._generate_empty_elim(
+            tournament, self._next_power_of_two(qualifier_count)
+        )
+        return group_matches + playoff_matches
+
+    @staticmethod
+    def _group_side_key(match, side):
+        if side == 1:
+            return (match.player1_id, match.pair1_player2_id)
+        return (match.player2_id, match.pair2_player2_id)
+
+    @classmethod
+    def _group_standings(cls, matches):
+        rows = {}
+
+        def ensure_row(match, side):
+            key = cls._group_side_key(match, side)
+            if key[0] is None:
+                return None
+            if key not in rows:
+                player = match.player1 if side == 1 else match.player2
+                partner = (
+                    match.pair1_player2 if side == 1 else match.pair2_player2
+                )
+                rows[key] = {
+                    "key": key,
+                    "player": player,
+                    "partner": partner,
+                    "name": f"{player.last_name} {player.first_name}",
+                    "wins": 0,
+                    "losses": 0,
+                    "sets_won": 0,
+                    "sets_lost": 0,
+                    "games_won": 0,
+                    "games_lost": 0,
+                }
+            return rows[key]
+
+        for match in matches:
+            side1 = ensure_row(match, 1)
+            side2 = ensure_row(match, 2)
+            if not side1 or not side2:
+                continue
+
+            if match.status in (Match.Status.FINISHED, Match.Status.WALKOVER):
+                if match.winner_id == match.player1_id:
+                    side1["wins"] += 1
+                    side2["losses"] += 1
+                elif match.winner_id == match.player2_id:
+                    side2["wins"] += 1
+                    side1["losses"] += 1
+
+            for home, away in (
+                (match.set1_home, match.set1_away),
+                (match.set2_home, match.set2_away),
+                (match.set3_home, match.set3_away),
+            ):
+                if home is None or away is None:
+                    continue
+                side1["games_won"] += home
+                side1["games_lost"] += away
+                side2["games_won"] += away
+                side2["games_lost"] += home
+                if home > away:
+                    side1["sets_won"] += 1
+                    side2["sets_lost"] += 1
+                elif away > home:
+                    side2["sets_won"] += 1
+                    side1["sets_lost"] += 1
+
+        result = list(rows.values())
+        for row in result:
+            row["set_diff"] = row["sets_won"] - row["sets_lost"]
+            row["game_diff"] = row["games_won"] - row["games_lost"]
+        result.sort(
+            key=lambda row: (
+                -row["wins"],
+                -row["set_diff"],
+                -row["game_diff"],
+                row["name"],
+            )
+        )
+        return result
+
+    # ── Итоговый турнир: 6 мужчин + 6 женщин ───────────────────────────────
+
+    FINAL_GROUP_LABELS = ("A", "B")
+    FINAL_GROUP_ADVANCE = 2
+    FINAL_PER_GENDER = 6
+
+    def _split_final_groups(self, items):
+        groups = {label: [] for label in self.FINAL_GROUP_LABELS}
+        unassigned = []
+        for item in items:
+            label = (item.get("group") or "").strip().upper()
+            if label in groups:
+                groups[label].append(item)
+            else:
+                unassigned.append(item)
+
+        if not groups["A"] and not groups["B"]:
+            for index, item in enumerate(items):
+                cycle, position = divmod(index, len(self.FINAL_GROUP_LABELS))
+                if cycle % 2:
+                    position = len(self.FINAL_GROUP_LABELS) - 1 - position
+                groups[self.FINAL_GROUP_LABELS[position]].append(item)
+            return groups
+
+        for item in unassigned:
+            target = min(
+                self.FINAL_GROUP_LABELS,
+                key=lambda label: len(groups[label]),
+            )
+            groups[target].append(item)
+        return groups
+
+    def _generate_final_playoff(self, tournament, gender):
+        """Два полуфинала + финал для одного пола. Матча за 3-е место нет."""
+        semifinals = [
+            Match(
+                tournament=tournament,
+                bracket=Match.Bracket.WINNERS,
+                gender_type=gender,
+                round_number=1,
+                slot_index=index,
+                status=Match.Status.SCHEDULED,
+            )
+            for index in range(2)
+        ]
+        final = Match(
+            tournament=tournament,
+            bracket=Match.Bracket.WINNERS,
+            gender_type=gender,
+            round_number=2,
+            slot_index=0,
+            status=Match.Status.SCHEDULED,
+        )
+        all_matches = semifinals + [final]
+        Match.objects.bulk_create(all_matches)
+        for index, semi in enumerate(semifinals):
+            semi.next_match = final
+            semi.next_slot = index + 1
+        Match.objects.bulk_update(semifinals, ["next_match", "next_slot"])
+        return all_matches
+
+    def _generate_year_final(self, tournament, regs, allow_empty=False):
+        items_by_gender = {"male": [], "female": []}
+        for reg in regs:
+            gender = getattr(reg.player, "gender", None)
+            if gender not in items_by_gender:
+                continue
+            items_by_gender[gender].append({
+                "player": reg.player,
+                "partner": None,
+                "group": reg.group_name or "",
+            })
+
+        group_matches = []
+        for gender in ("male", "female"):
+            items = list(items_by_gender[gender])
+            if allow_empty:
+                while len(items) < self.FINAL_PER_GENDER:
+                    items.append({
+                        "player": None,
+                        "partner": None,
+                        "group": "",
+                    })
+            groups = self._split_final_groups(items)
+            for label in self.FINAL_GROUP_LABELS:
+                participants = [
+                    (item["player"], item["partner"])
+                    for item in groups[label]
+                ]
+                group_matches.extend(
+                    self._gen_group_matches(
+                        tournament,
+                        label,
+                        participants,
+                        gender_type=gender,
+                    )
+                )
+
+        if group_matches:
+            Match.objects.bulk_create(group_matches)
+
+        playoff_matches = []
+        for gender in ("male", "female"):
+            playoff_matches.extend(
+                self._generate_final_playoff(tournament, gender)
+            )
+        return group_matches + playoff_matches
+
+    def _fill_year_final_playoff(self, tournament):
+        group_matches = list(
+            Match.objects
+            .filter(tournament=tournament, bracket=Match.Bracket.GROUP)
+            .select_related("player1", "player2")
+        )
+        if not group_matches:
+            return Response(
+                {"detail": "Сначала сгенерируйте групповой этап."},
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+        unfinished = [
+            match for match in group_matches
+            if match.status not in (Match.Status.FINISHED, Match.Status.WALKOVER)
+        ]
+        if unfinished:
+            return Response(
+                {
+                    "detail": (
+                        "Сначала завершите все матчи групп. "
+                        f"Осталось: {len(unfinished)}."
+                    )
+                },
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        for gender in ("male", "female"):
+            gender_matches = [
+                match for match in group_matches
+                if match.gender_type == gender
+            ]
+            standings_by_group = {
+                label: self._group_standings([
+                    match for match in gender_matches
+                    if match.group == label
+                ])
+                for label in self.FINAL_GROUP_LABELS
+            }
+            group_a = standings_by_group["A"][:self.FINAL_GROUP_ADVANCE]
+            group_b = standings_by_group["B"][:self.FINAL_GROUP_ADVANCE]
+            # Порядок для _seed_slots(4): позиции 0/3/1/2 →
+            # полуфиналы A1–B2 и B1–A2.
+            ordered_rows = [
+                group_a[0] if len(group_a) > 0 else None,
+                group_b[0] if len(group_b) > 0 else None,
+                group_b[1] if len(group_b) > 1 else None,
+                group_a[1] if len(group_a) > 1 else None,
+            ]
+            qualified_rows = [row for row in ordered_rows if row is not None]
+
+            playoff_matches = list(
+                Match.objects
+                .filter(
+                    tournament=tournament,
+                    gender_type=gender,
+                    bracket=Match.Bracket.WINNERS,
+                )
+                .order_by("round_number", "slot_index")
+            )
+            if not playoff_matches:
+                self._generate_final_playoff(tournament, gender)
+                playoff_matches = list(
+                    Match.objects
+                    .filter(
+                        tournament=tournament,
+                        gender_type=gender,
+                        bracket=Match.Bracket.WINNERS,
+                    )
+                    .order_by("round_number", "slot_index")
+                )
+
+            first_round = [
+                match for match in playoff_matches
+                if match.round_number == 1
+            ]
+            first_round.sort(key=lambda match: match.slot_index)
+            size = max(len(first_round) * 2, 2)
+            participants = [
+                (row["player"], row["partner"])
+                for row in qualified_rows
+            ]
+            slots = self._seed_slots(participants, size)
+
+            for match in playoff_matches:
+                match.player1 = None
+                match.pair1_player2 = None
+                match.player2 = None
+                match.pair2_player2 = None
+                match.winner = None
+                match.status = Match.Status.SCHEDULED
+                match.score = ""
+
+            for index, match in enumerate(first_round):
+                first = slots[2 * index] if 2 * index < size else None
+                second = slots[2 * index + 1] if 2 * index + 1 < size else None
+                if first:
+                    match.player1, match.pair1_player2 = first
+                if second:
+                    match.player2, match.pair2_player2 = second
+
+            Match.objects.bulk_update(
+                playoff_matches,
+                [
+                    "player1", "pair1_player2", "player2", "pair2_player2",
+                    "winner", "status", "score",
+                ],
+            )
+
+            rounds = []
+            for round_number in sorted({
+                match.round_number for match in playoff_matches
+            }):
+                rounds.append(sorted(
+                    [
+                        match for match in playoff_matches
+                        if match.round_number == round_number
+                    ],
+                    key=lambda match: match.slot_index,
+                ))
+            self._pass_byes(rounds, enabled=True)
+
+        qs = Match.objects.filter(tournament=tournament).select_related(
+            "player1", "player2", "pair1_player2", "pair2_player2", "winner"
+        )
+        return Response(MatchSerializer(qs, many=True).data)
+
+    @action(detail=True, methods=["post"], url_path="fill_playoff")
+    def fill_playoff(self, request, pk=None):
+        """Заполнить плей-офф по итогам групп."""
+        if not self._can_edit_content(request.user):
+            return Response({"detail": "Недостаточно прав."}, status=403)
+        tournament = self.get_object()
+        if tournament.format == Tournament.Format.YEAR_FINAL:
+            return self._fill_year_final_playoff(tournament)
+        group_matches = list(
+            Match.objects
+            .filter(tournament=tournament, bracket=Match.Bracket.GROUP)
+            .select_related("player1", "player2", "pair1_player2", "pair2_player2")
+        )
+        if not group_matches:
+            return Response(
+                {"detail": "Сначала сгенерируйте групповой этап."},
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+        unfinished = [
+            match for match in group_matches
+            if match.status not in (Match.Status.FINISHED, Match.Status.WALKOVER)
+        ]
+        if unfinished:
+            return Response(
+                {
+                    "detail": (
+                        "Сначала завершите все матчи групп. "
+                        f"Осталось: {len(unfinished)}."
+                    )
+                },
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        group_count = max(int(tournament.group_count or 1), 1)
+        advance = max(int(tournament.group_advance or 1), 1)
+        wildcards = max(int(tournament.playoff_wildcards or 0), 0)
+        labels = self._group_labels(group_count)
+
+        qualified = []
+        remaining = []
+        for label in labels:
+            standings = self._group_standings(
+                [match for match in group_matches if match.group == label]
+            )
+            qualified.extend(standings[:advance])
+            remaining.extend(standings[advance:])
+
+        remaining.sort(
+            key=lambda row: (
+                -row["wins"],
+                -row["set_diff"],
+                -row["game_diff"],
+                row["name"],
+            )
+        )
+        qualified.extend(remaining[:wildcards])
+
+        if len(qualified) < 2:
+            return Response(
+                {"detail": "Недостаточно участников для плей-офф."},
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        playoff_matches = list(
+            Match.objects
+            .filter(
+                tournament=tournament,
+                bracket__in=[Match.Bracket.WINNERS, Match.Bracket.THIRD_PLACE],
+            )
+            .order_by("round_number", "slot_index")
+        )
+        if not playoff_matches:
+            self._generate_empty_elim(
+                tournament, self._next_power_of_two(len(qualified))
+            )
+            playoff_matches = list(
+                Match.objects
+                .filter(
+                    tournament=tournament,
+                    bracket__in=[Match.Bracket.WINNERS, Match.Bracket.THIRD_PLACE],
+                )
+                .order_by("round_number", "slot_index")
+            )
+
+        first_round = [
+            match for match in playoff_matches
+            if match.bracket == Match.Bracket.WINNERS and match.round_number == 1
+        ]
+        first_round.sort(key=lambda match: match.slot_index)
+        size = max(len(first_round) * 2, 2)
+        if len(qualified) > size:
+            size = self._next_power_of_two(len(qualified))
+            return Response(
+                {
+                    "detail": (
+                        "В плей-офф больше участников, чем слотов. "
+                        "Перегенерируйте сетку."
+                    )
+                },
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        participants = [(row["player"], row["partner"]) for row in qualified]
+        slots = self._seed_slots(participants, size)
+
+        for match in playoff_matches:
+            match.player1 = None
+            match.pair1_player2 = None
+            match.player2 = None
+            match.pair2_player2 = None
+            match.winner = None
+            match.status = Match.Status.SCHEDULED
+            match.score = ""
+
+        for index, match in enumerate(first_round):
+            first = slots[2 * index] if 2 * index < size else None
+            second = slots[2 * index + 1] if 2 * index + 1 < size else None
+            if first:
+                match.player1, match.pair1_player2 = first
+            if second:
+                match.player2, match.pair2_player2 = second
+
+        Match.objects.bulk_update(
+            playoff_matches,
+            [
+                "player1", "pair1_player2", "player2", "pair2_player2",
+                "winner", "status", "score",
+            ],
+        )
+
+        rounds = []
+        for round_number in sorted({
+            match.round_number
+            for match in playoff_matches
+            if match.bracket == Match.Bracket.WINNERS
+        }):
+            rounds.append(sorted(
+                [
+                    match for match in playoff_matches
+                    if match.bracket == Match.Bracket.WINNERS
+                    and match.round_number == round_number
+                ],
+                key=lambda match: match.slot_index,
+            ))
+        self._pass_byes(rounds, enabled=True)
+
+        qs = Match.objects.filter(tournament=tournament).select_related(
+            "player1", "player2", "pair1_player2", "pair2_player2", "winner"
+        )
+        return Response(MatchSerializer(qs, many=True).data)
 
     def _generate_doubles(self, tournament, regs):
         grouped = defaultdict(list)
@@ -1152,15 +1785,35 @@ class TournamentRegistrationViewSet(ModelViewSet):
                     status=http_status.HTTP_400_BAD_REQUEST,
                 )
 
-            approved_count = TournamentRegistration.objects.filter(
+            approved_qs = TournamentRegistration.objects.filter(
                 tournament=tournament,
                 status=TournamentRegistration.Status.APPROVED,
-            ).count()
-            if approved_count + len(pending) > tournament.max_players:
-                return Response(
-                    {"detail": "В турнире нет свободных мест."},
-                    status=http_status.HTTP_400_BAD_REQUEST,
-                )
+            )
+            approved_count = approved_qs.count()
+            if tournament.format == Tournament.Format.YEAR_FINAL:
+                for gender in {reg.player.gender for reg in pending}:
+                    already = approved_qs.filter(player__gender=gender).count()
+                    adding = sum(1 for reg in pending if reg.player.gender == gender)
+                    if already + adding > 6:
+                        return Response(
+                            {
+                                "detail": (
+                                    "В итоговом турнире может быть не более "
+                                    "6 мужчин и 6 женщин."
+                                )
+                            },
+                            status=http_status.HTTP_400_BAD_REQUEST,
+                        )
+            else:
+                if tournament.kind == Tournament.Kind.DOUBLES:
+                    occupied = (approved_count + len(pending) + 1) // 2
+                else:
+                    occupied = approved_count + len(pending)
+                if occupied > tournament.max_players:
+                    return Response(
+                        {"detail": "В турнире нет свободных мест."},
+                        status=http_status.HTTP_400_BAD_REQUEST,
+                    )
 
             for reg in pending:
                 reg.status = TournamentRegistration.Status.APPROVED

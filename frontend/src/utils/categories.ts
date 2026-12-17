@@ -18,7 +18,8 @@ export function categoryValue(kind: string, gender: string): string {
   return `${kind}_${gender}`
 }
 
-export function categoryLabel(kind: string, gender: string): string {
+export function categoryLabel(kind: string, gender: string, format?: string): string {
+  if (format === 'year_final') return 'Мужчины + женщины'
   return CATEGORIES.find(c => c.kind === kind && c.gender === gender)?.label
     ?? `${kind} ${gender}`
 }
