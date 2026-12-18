@@ -41,7 +41,10 @@ def recalculate_seeds(tournament):
     """Посев 1–4 получают сильнейшие участники.
 
     В парном турнире рейтинг считается по паре: сумма парных очков обоих партнёров.
+    В итоговом турнире посев задаёт организатор вручную.
     """
+    if tournament.format == Tournament.Format.YEAR_FINAL:
+        return
     regs = list(
         TournamentRegistration.objects
         .filter(
@@ -817,7 +820,7 @@ class TournamentViewSet(ModelViewSet):
         return (match.player2_id, match.pair2_player2_id)
 
     @classmethod
-    def _group_standings(cls, matches):
+    def _group_standings(cls, matches, seed_by_player=None):
         rows = {}
 
         def ensure_row(match, side):
@@ -834,6 +837,10 @@ class TournamentViewSet(ModelViewSet):
                     "player": player,
                     "partner": partner,
                     "name": f"{player.last_name} {player.first_name}",
+                    "seed": (
+                        seed_by_player.get(key[0])
+                        if seed_by_player else None
+                    ),
                     "wins": 0,
                     "losses": 0,
                     "sets_won": 0,
@@ -884,6 +891,8 @@ class TournamentViewSet(ModelViewSet):
                 -row["wins"],
                 -row["set_diff"],
                 -row["game_diff"],
+                row["seed"] is None,
+                row["seed"] or 0,
                 row["name"],
             )
         )
@@ -961,11 +970,16 @@ class TournamentViewSet(ModelViewSet):
                 "player": reg.player,
                 "partner": None,
                 "group": reg.group_name or "",
+                "seed": reg.seed,
             })
 
         group_matches = []
         for gender in ("male", "female"):
             items = list(items_by_gender[gender])
+            items.sort(key=lambda item: (
+                item.get("seed") is None,
+                item.get("seed") or 0,
+            ))
             if allow_empty:
                 while len(items) < self.FINAL_PER_GENDER:
                     items.append({
@@ -1036,16 +1050,27 @@ class TournamentViewSet(ModelViewSet):
                 status=http_status.HTTP_400_BAD_REQUEST,
             )
 
+        seed_by_player = dict(
+            TournamentRegistration.objects
+            .filter(
+                tournament=tournament,
+                status=TournamentRegistration.Status.APPROVED,
+            )
+            .values_list("player_id", "seed")
+        )
         for gender in ("male", "female"):
             gender_matches = [
                 match for match in group_matches
                 if match.gender_type == gender
             ]
             standings_by_group = {
-                label: self._group_standings([
-                    match for match in gender_matches
-                    if match.group == label
-                ])
+                label: self._group_standings(
+                    [
+                        match for match in gender_matches
+                        if match.group == label
+                    ],
+                    seed_by_player=seed_by_player,
+                )
                 for label in self.FINAL_GROUP_LABELS
             }
             group_a = standings_by_group["A"][:self.FINAL_GROUP_ADVANCE]

@@ -206,6 +206,42 @@ class TestYearFinal:
         assert response.status_code == 400
         assert "не может быть больше 3" in response.json()["detail"]
 
+    def test_manual_seeds_survive_generation_and_order_group_rows(
+        self, staff_client, final_tournament, player_factory
+    ):
+        men, women = make_final_registrations(final_tournament, player_factory)
+        seeds = {men[0].id: 3, men[1].id: 1, men[2].id: 2}
+        for player in men[:3]:
+            TournamentRegistration.objects.filter(
+                tournament=final_tournament, player=player
+            ).update(seed=seeds[player.id])
+
+        staff_client.post(
+            f"/api/tournaments/{final_tournament.id}/generate_bracket/",
+            {"allow_empty": False},
+            format="json",
+        )
+
+        for player in men[:3]:
+            registration = TournamentRegistration.objects.get(
+                tournament=final_tournament, player=player
+            )
+            assert registration.seed == seeds[player.id]
+
+        from core.views.tournament import TournamentViewSet
+        group_matches = Match.objects.filter(
+            tournament=final_tournament,
+            bracket=Match.Bracket.GROUP,
+            gender_type="male",
+            group="A",
+        )
+        rows = TournamentViewSet._group_standings(
+            list(group_matches), seed_by_player=seeds
+        )
+        assert [row["player"].id for row in rows] == [
+            men[1].id, men[2].id, men[0].id,
+        ]
+
     def test_fill_playoff_creates_semis_and_final_for_both_genders(
         self, staff_client, final_tournament, player_factory
     ):
